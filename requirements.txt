@@ -1,0 +1,9 @@
+holos-tts-mlx==0.1
+stanza==1.15.1
+torch==2.8.0
+onnxruntime==1.32.0
+transformers==5.27.1
+num2words==0.5.14
+marisa-trie==1.4.2
+ipa-uk @ git+https://github.com/patriotyk/ipa-uk.git@3faf05ec50fd4880965b6c76f8e479a4f82117f5
+six==1.17.0

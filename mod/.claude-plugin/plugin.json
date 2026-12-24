@@ -1,0 +1,1 @@
+{ "name": "holos-voice", "version": "0.1.0", "description": "Голосова розмова з Claude українською: локальне розпізнавання й озвучення, з перебиванням.", "types": "./types/index.d.ts" }

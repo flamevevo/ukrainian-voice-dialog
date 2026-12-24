@@ -1,0 +1,6 @@
+.DS_Store
+__pycache__/
+.lock
+voice-env/
+.build/
+.claude-plugin/types/
