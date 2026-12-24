@@ -8,6 +8,12 @@
 >
 > Неофіційне доповнення. Воно не створене, не схвалене й не підтримується компанією Anthropic. Claude і Claude Code – торговельні марки Anthropic.
 
+## Навіщо це
+
+У звичному голосовому режимі з людиною розмовляє окремий голосовий агент, а вже він переказує завдання Claude Code і переказує відповіді назад. Дорогою щось губиться або спотворюється.
+
+Тут посередника немає. Ти просто диктуєш текст, він іде промптом у ту саму сесію Claude Code, а її відповідь читається вголос. Це та сама сесія з усіма її можливостями, лише замість клавіатури й екрана – голос.
+
 ## Як це працює
 
 - Розпізнавання мови, визначення кінця думки й озвучення працюють на самому Mac.
@@ -66,3 +72,7 @@ bash ukrainian-voice-dialog/install.sh
 | [FluidAudio](https://github.com/FluidInference/FluidAudio) | запуск розпізнавання | Apache-2.0 |
 | [Stanza](https://huggingface.co/stanfordnlp/stanza-uk) | граматика для наголосів | Apache-2.0 |
 | [ukrainian-word-stress](https://github.com/patriotyk/ukrainian-word-stress), [ukrainian-accentor](https://github.com/egorsmkv/ukrainian-accentor), [ipa-uk](https://github.com/patriotyk/ipa-uk) | наголоси й фонеми | MIT |
+
+## Ліцензія
+
+[MIT](LICENSE) – на код цього репозиторію. На чужі моделі й бібліотеки діють їхні ліцензії з таблиці вище.
