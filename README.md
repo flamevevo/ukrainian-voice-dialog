@@ -2,10 +2,8 @@
 
 Голосовий діалог українською для Claude Code на Mac: говориш, чуєш відповідь і можеш перебити її будь-коли.
 
-*Hands-free Ukrainian voice conversation for Claude Code on Apple silicon Macs. Speech recognition, turn detection and speech synthesis run locally. Fully vibe-coded.*
+*Hands-free Ukrainian voice conversation for Claude Code on Apple silicon Macs. Speech recognition, turn detection and speech synthesis run locally.*
 
-> **Повністю вайбкоджений проєкт.** Увесь код і ці інструкції написав ШІ за завданнями людини. Перевірено поки лише на одному Mac (M1 Pro), тож можливі помилки.
->
 > Неофіційне доповнення. Воно не створене, не схвалене й не підтримується компанією Anthropic. Claude і Claude Code – торговельні марки Anthropic.
 
 ## Навіщо це
@@ -22,6 +20,8 @@
 - Глушіння луни дає змогу говорити через динаміки, без навушників.
 
 ## Що потрібно
+
+Перевірено на MacBook з M1 Pro і M3 Max.
 
 - Mac з процесором Apple (M1 або новіший), macOS 15 або новіша, 8 ГБ вільного місця.
 - Програма Claude, у якій виконано вхід.
