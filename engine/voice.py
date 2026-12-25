@@ -1,5 +1,5 @@
 """Керує розмовою: кінець думки, перебивання, озвучення. JSON-рядки: stdin від мода, stdout до мода."""
-import base64, fcntl, json, os, queue, re, subprocess, sys, threading, time, warnings
+import base64, difflib, fcntl, json, os, queue, re, subprocess, sys, threading, time, warnings
 warnings.filterwarnings('ignore')
 os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1'); os.environ.setdefault('HF_HUB_OFFLINE', '1'); os.environ.setdefault('TQDM_DISABLE', '1')
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
@@ -7,6 +7,16 @@ OUT = os.fdopen(os.dup(1), 'w', buffering=1); os.dup2(2, 1)  # бібліоте�
 _lock = threading.Lock()
 T0 = time.time()
 TEST = '--file' in sys.argv
+HELPER_ARGS = os.environ.get('VOICEIO_ARGS', '').split()  # лише для перевірок: --levels 1, --gate, --echo
+
+
+def tuned():
+    """Поріг луни, підібраний для цього Mac (tune.py). Без файла чи з хибним файлом діють звичайні значення."""
+    try:
+        with open(os.path.join(HERE, '..', 'tuning.json')) as f: t = json.load(f)
+        g, s = float(t['gate']), float(t['settle'])
+        return ['--gate', str(g), '--settle', str(s)] if -60 <= g <= -10 and 1 <= s <= 5 else []
+    except (OSError, ValueError, KeyError, TypeError): return []
 
 
 def emit(**o):
@@ -15,7 +25,7 @@ def emit(**o):
 
 
 ACK = {'угу', 'ага', 'мгм', 'ммм', 'гм', 'хм', 'так', 'ну', 'ок', 'окей', 'ясно', 'добре', 'зрозуміло', 'зрозумів', 'точно', 'клас', 'супер', 'слухаю', 'е', 'а', 'о', 'м', 'та'}
-STOP = {'стоп', 'зупинись', 'зупинися', 'досить', 'помовчи', 'стій', 'тихо', 'замовкни', 'чекай', 'зачекай', 'почекай', 'хвилинку'}
+STOP = {'стоп', 'stop', 'зупинись', 'зупинися', 'досить', 'помовчи', 'стій', 'тихо', 'замовкни', 'чекай', 'зачекай', 'почекай', 'хвилинку'}
 QUIT = ('заверши розмову', 'завершити розмову', 'закінчи розмову', 'закінчити розмову', 'кінець розмови', 'вимкни мікрофон')
 # «Повтори», «повтори ще раз, будь ласка»: лише такі слова. «Повтори це простіше» – уже прохання до Claude.
 AGAIN = {'ще', 'раз', 'разок', 'будь', 'ласка', 'прошу', 'мені', 'це', 'останнє', 'останню', 'повідомлення', 'відповідь', 'а', 'ну', 'можеш', 'давай', 'клод', 'клоде', 'еще', 'ещё', 'пожалуйста', 'будласка', 'будьласка'}
@@ -34,7 +44,31 @@ def is_repeat(w):
     return said[0].startswith('повтор') or (said[0] in ('прочитай', 'скажи') and 'ще' in w and 'раз' in w)
 
 
-words = lambda t: re.findall(r"[\w'’]+", t.lower())
+words = lambda t: re.findall(r"\w[\w'’]*", t.lower())  # самотній апостроф чи крапка – не слово
+CYRILLIC = re.compile('[а-яіїєґё]', re.I)
+SHORT_LATIN = {'ok', 'no', 'go', 'hi'}
+AFTER_REPLY = 2.0  # секунд після відповіді, коли її луна ще можлива
+
+
+def is_command(w):
+    low = ' '.join(w)
+    return 'stop' in w or w[0] in STOP or is_repeat(w) or (len(w) <= 6 and any(q in low for q in QUIT))
+
+
+def is_noise(text, w):
+    """Уривок, з якого розпізнавання вигадало дві латинські літери («Ye'.»). Числа й абревіатури не чіпаємо."""
+    letters = ''.join(i for i in ''.join(w) if i.isalpha())
+    return (len(w) <= 2 and 0 < len(letters) <= 2 and not CYRILLIC.search(text) and not text.isupper()
+            and not any(c.isdigit() for c in text) and letters not in SHORT_LATIN)
+
+
+def is_echo(text, w, spoken):
+    """Власний голос із динаміків: кілька слів без кирилиці або шматок того, що щойно звучало."""
+    if len(w) <= 3 and not CYRILLIC.search(text): return True
+    if len(w) < 3: return False
+    said = words(spoken)
+    run = difflib.SequenceMatcher(None, w, said, autojunk=False).find_longest_match(0, len(w), 0, len(said)).size
+    return run >= .8 * len(w)
 
 
 class Speaker(threading.Thread):
@@ -103,6 +137,7 @@ class Conversation:
         self.cut = False; self.ended = True; self.busy = False; self.muted = False; self.quiet = False
         self.u = None; self.turn = Turn(); self.sp = Speaker(self, voice); self.split = self._splitter()
         self.state = None; self.ready = set(); self.held = None
+        self.spoken = ''; self.quiet_at = -1e9; self.skip = None
 
     def _splitter(self):
         from text_uk import Sentences
@@ -111,7 +146,7 @@ class Conversation:
     # --- мікрофон і динаміки
     def start(self):
         self.set('loading')
-        args = [os.path.join(HERE, '..', 'helper', '.build', 'release', 'VoiceIO')] + (['--file', '1'] if TEST else [])
+        args = [os.path.join(HERE, '..', 'helper', '.build', 'release', 'VoiceIO')] + (['--file', '1'] if TEST else []) + (HELPER_ARGS or ([] if TEST else tuned()))
         self.io = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         threading.Thread(target=self._read, args=(self.io.stdout, 'io'), daemon=True).start()
         threading.Thread(target=self._read, args=(sys.stdin, 'mod'), daemon=True).start()
@@ -148,6 +183,10 @@ class Conversation:
         self.ended = final
         if self.u is None: self.rest()
 
+    def heard_now(self):
+        """Що вже прозвучало або звучить зараз, без речень, які ще в черзі."""
+        return ' '.join(s for i, s in enumerate(self.sent) if i <= len(self.done))
+
     def silence(self):
         """Замовкнути. Повертає останнє, що людина встигла почути."""
         with self.guard:
@@ -155,6 +194,7 @@ class Conversation:
         heard = [s for i, s in enumerate(self.sent) if i in self.done]
         now = next((s for i, s in enumerate(self.sent) if i not in self.done), '')
         was = self.playing
+        if was: self.spoken = self.heard_now(); self.quiet_at = time.monotonic()
         self.sent = []; self.done = set(); self.playing = False; self.split = self._splitter()
         return (' '.join(heard)[-240:], now) if was else None
 
@@ -172,15 +212,18 @@ class Conversation:
     def hear(self, e):
         k = e['ev']; u = e.get('u')
         if k == 'voice':
-            if self.muted: return
-            if self.u is None or self.u['id'] != u: self.u = dict(id=u, p=None, text=None, ms=0, over=self.playing, len=0)
+            if self.muted: self.skip = u; return
+            if u == self.skip: return  # почалося ще з вимкненим мікрофоном
+            if self.u is None or self.u['id'] != u:
+                near = self.playing or time.monotonic() - self.quiet_at < AFTER_REPLY
+                self.u = dict(id=u, p=None, text=None, ms=0, over=self.playing, near=near, len=0)
             if self.playing:
                 if e['n'] == 1: self.io_send(op='duck', on=True)
                 elif e['n'] == 2: self.io_send(op='pause'); emit(ev='barge')
             elif self.busy: self.io_send(op='pause')  # відповідь, що саме надійшла, почекає
             if e['n'] >= 2 or not self.playing: self.set('hearing')
             return
-        if self.muted:
+        if self.muted or u == self.skip:
             if k == 'pause': self.io_send(op='finish', u=u)
             return
         if self.u is None or self.u['id'] != u: return
@@ -197,7 +240,9 @@ class Conversation:
     def decide(self):
         x = self.u
         if not x or x['text'] is None or x['p'] is None: return
-        w = words(x['text']); halt = len(w) <= 3 and bool(w) and (w[0] in STOP or (len(w) == 1 and w[0].startswith('стоп')))
+        w = words(x['text'])
+        halt = len(w) <= 3 and bool(w) and (w[0] in STOP or (len(w) == 1 and (
+            w[0].startswith('стоп') or (self.playing and w[0] in ('топ', 'топа', 'топо')))))  # тихе «с» на початку губиться
         if w and not halt:
             # Що впевненіша модель, то коротша пауза; одне-два слова («Привіт…») часто мають продовження.
             need = SILENCE_MAX if x['p'] < .5 else 1024 if x['p'] < .8 or len(w) <= 2 or x['voiced'] > 16 else 768
@@ -206,7 +251,9 @@ class Conversation:
             if x['ms'] < need: return
         self.u = None; self.io_send(op='finish', u=x['id'])
         over = self.playing
-        if not w or (over and len(w) <= 3 and all(i in ACK for i in w) and not self.nearly_done()):
+        junk = bool(w) and not halt and not is_command(w) and (
+            is_noise(x['text'], w) or (x['near'] and is_echo(x['text'], w, self.heard_now() if over else self.spoken)))
+        if not w or junk or (over and len(w) <= 3 and all(i in ACK for i in w) and not self.nearly_done()):
             self.io_send(op='duck', on=False); self.io_send(op='resume')
             emit(ev='ignored', text=x['text']); return self.rest()
         low = ' '.join(w)
@@ -236,6 +283,8 @@ class Conversation:
                 if last: self.done.add(sid); self.check()
             elif k == 'fatal': emit(ev='fatal', message=e['message']); raise SystemExit
             elif k == 'error': emit(ev='log', message=e['message'])
+            elif k in ('echo', 'level'):
+                if TEST or HELPER_ARGS: emit(**e)
             elif len(self.ready) == 3: self.hear(e)
         elif who == 'mod':
             op = e.get('op')
@@ -246,7 +295,9 @@ class Conversation:
             elif op == 'repeat': self.repeat(e.get('text', ''))
             elif op == 'hush': self.silence(); self.cut = self.busy; self.rest()
             elif op == 'mute':
-                self.muted = e['on']; self.u = None
+                self.muted = e['on']
+                if self.u: self.skip = self.u['id']; self.io_send(op='finish', u=self.skip); self.io_send(op='resume')
+                self.u = None
                 self.rest()
             elif op == 'sound':
                 self.quiet = not e['on']
@@ -270,6 +321,7 @@ class Conversation:
 
     def check(self):
         if self.playing and len(self.done) >= len(self.sent):
+            self.spoken = self.heard_now(); self.quiet_at = time.monotonic()
             self.playing = False; self.sent = []; self.done = set()
             if self.u is None: self.rest()
 

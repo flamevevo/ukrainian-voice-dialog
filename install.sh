@@ -20,7 +20,7 @@ done
 
 echo "2/5 Копіюю файли"
 mkdir -p "$APP/engine" "$APP/helper"
-cp "$HERE"/engine/* "$APP/engine/"
+cp "$HERE"/engine/*.py "$HERE"/engine/*.json "$APP/engine/"
 cp "$HERE/helper/Package.swift" "$HERE/helper/Package.resolved" "$APP/helper/"
 rm -rf "$APP/helper/Sources"; cp -R "$HERE/helper/Sources" "$APP/helper/"
 

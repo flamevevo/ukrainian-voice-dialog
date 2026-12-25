@@ -4,3 +4,4 @@ __pycache__/
 voice-env/
 .build/
 .claude-plugin/types/
+tuning.json

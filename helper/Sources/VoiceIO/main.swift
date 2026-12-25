@@ -18,6 +18,19 @@ func argument(_ n: String) -> String? {
 
 // MARK: Відтворення
 
+/// Коли звук востаннє почав грати після тиші чи паузи. У перші секунди глушіння луни ще підлаштовується,
+/// і залишок власного голосу схожий на репліку людини. Пише черга звуку, читає Listener.
+final class PlaybackStart: @unchecked Sendable {
+    static let shared = PlaybackStart()
+    private let lock = NSLock()
+    private var at: UInt64?
+    func mark() { lock.withLock { at = DispatchTime.now().uptimeNanoseconds } }
+    /// Секунд від початку відтворення; nil, якщо ще нічого не грало.
+    var age: Double? {
+        lock.withLock { at.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1e9 } }
+    }
+}
+
 protocol Output: AnyObject {
     func play(_ s: [Float], id: Int)
     func duck(_ on: Bool)
@@ -29,23 +42,42 @@ protocol Output: AnyObject {
 /// Без звукової карти: «грає» за годинником, для перевірок.
 final class ClockOutput: Output {
     private let q = DispatchQueue(label: "clock")
-    private var items: [(Int, Double)] = []
+    private var items: [(id: Int, pcm: [Float], at: Int)] = []
     private var paused = false
+    /// Імітація луни (--echo ДБ): перші 0,75 с відтворення тихо повертаються в «мікрофон».
+    private let echo = argument("--echo").flatMap { Float($0) }.map { powf(10, $0 / 20) }
     private var timer: DispatchSourceTimer?
     init() {
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now(), repeating: 0.02)
         t.setEventHandler { [unowned self] in
             guard !paused, !items.isEmpty else { return }
-            items[0].1 -= 0.02
-            if items[0].1 <= 0 { emit(["ev": "played", "id": items.removeFirst().0]) }
+            if let echo, let age = PlaybackStart.shared.age, age < 0.75 {
+                let pcm = items[0].pcm, at = items[0].at
+                Injected.shared.addEcho((0..<320).map { i in
+                    let k = at + i * 3 / 2
+                    return k < pcm.count ? pcm[k] * echo : 0
+                })
+            }
+            items[0].at += 480
+            if items[0].at >= items[0].pcm.count { emit(["ev": "played", "id": items.removeFirst().id]) }
         }
         t.resume(); timer = t
     }
-    func play(_ s: [Float], id: Int) { q.async { self.items.append((id, Double(s.count) / 24000)) } }
+    func play(_ s: [Float], id: Int) {
+        q.async {
+            if self.items.isEmpty, !self.paused { PlaybackStart.shared.mark() }
+            self.items.append((id, s, 0))
+        }
+    }
     func duck(_ on: Bool) {}
     func pause() { q.async { self.paused = true } }
-    func resume() { q.async { self.paused = false } }
+    func resume() {
+        q.async {
+            if self.paused, !self.items.isEmpty { PlaybackStart.shared.mark() }
+            self.paused = false
+        }
+    }
     func stop() { q.async { self.items = []; self.paused = false } }
 }
 
@@ -157,6 +189,7 @@ final class LiveAudio: Output {
         guard let b = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(max(1, s.count))) else { return }
         b.frameLength = AVAudioFrameCount(s.count)
         s.withUnsafeBufferPointer { if let p = $0.baseAddress { memcpy(b.floatChannelData![0], p, s.count * 4) } }
+        if pending.isEmpty, !paused { PlaybackStart.shared.mark() }
         pending.append((id, s))
         let g = generation
         player.scheduleBuffer(b, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -170,12 +203,57 @@ final class LiveAudio: Output {
     func play(_ s: [Float], id: Int) { q.async { self.enqueue(s, id) } }
     func duck(_ on: Bool) { q.async { self.player.volume = on ? 0.25 : 1 } }
     func pause() { q.async { self.paused = true; self.player.pause() } }
-    func resume() { q.async { self.paused = false; self.player.volume = 1; self.player.play() } }
+    func resume() {
+        q.async {
+            if self.paused, !self.pending.isEmpty { PlaybackStart.shared.mark() }
+            self.paused = false; self.player.volume = 1; self.player.play()
+        }
+    }
     func stop() {
         q.async {
             self.generation += 1; self.pending = []; self.paused = false
             self.player.stop(); self.player.volume = 1; self.player.play()
         }
+    }
+}
+
+// MARK: Лише українська
+
+/// Модель знає кілька мов, а бібліотека відсіює для української тільки латинку. Тож токени, яких в українській
+/// не буває, позначаємо невидимим знаком: фільтр їх відкидає, і декодер бере найімовірніший з решти.
+enum UkrainianOnly {
+    static let mark: Character = "\u{E000}"
+    static let letters = Set("ыэёъЫЭЁЪ")
+    static let words: Set<String> = [
+        " и", " что", " если", " или", " есть", " только", " сейчас", " еще", " когда", " как", " его", "ются",
+    ]
+
+    static func vocabulary(_ v: [Int: String]) -> [Int: String] {
+        v.mapValues { t in
+            let plain = t.replacingOccurrences(of: "\u{2581}", with: " ").lowercased()
+            return t.contains(where: letters.contains) || words.contains(plain) ? t + String(mark) : t
+        }
+    }
+
+    /// Слова, яких в українській немає: декодер міг скласти їх із дрібних токенів.
+    static let same = [
+        "что": "що", "чтобы": "щоб", "если": "якщо", "или": "або", "и": "і", "есть": "є", "только": "тільки", "сейчас": "зараз",
+        "еще": "ще", "ещё": "ще", "когда": "коли", "как": "як", "его": "його", "это": "це", "привет": "привіт",
+    ]
+    static let near: [Character: String] = ["ы": "и", "Ы": "И", "э": "е", "Э": "Е", "ё": "йо", "Ё": "Йо", "ъ": "", "Ъ": ""]
+
+    /// Позначений токен лишається, коли іншого варіанта не було: тоді замінюємо слово або літери на українські.
+    static func text(_ s: String) -> String {
+        var out = "", word = ""
+        func close() {
+            if let w = same[word.lowercased()] {
+                out += word.first!.isUppercase ? w.prefix(1).uppercased() + w.dropFirst() : w
+            } else { out += word.reduce(into: "") { $0 += near[$1] ?? String($1) } }
+            word = ""
+        }
+        for c in s where c != mark { if c.isLetter { word.append(c) } else { close(); out.append(c) } }
+        close()
+        return out
     }
 }
 
@@ -188,6 +266,8 @@ actor Listener {
     var state: VadStreamState
     var rest: [Float] = []
     var before: [[Float]] = []
+    /// Щойно відсіяний шматок: якщо одразу за ним гучна мова, там міг бути її тихий перший звук («с» у «стоп»).
+    var onset: [Float] = []
     var speech: [Float] = []
     var active = false
     var voiced = 0
@@ -197,6 +277,13 @@ actor Listener {
     let hop = 4096  // 256 мс
     let on: Float = 0.6
     let off: Float = 0.35
+    /// Скільки після початку відтворення не довіряти тихим звукам, секунд.
+    let settling = argument("--settle").flatMap { Double($0) } ?? 2.0
+    /// Заміри з вбудованими динаміками: луна зазвичай -38…-55 dBFS, людина під час перебивання -14…-22.
+    /// Поріг ближче до луни, щоб не губити тихий голос; що проскочить, відсіює is_echo у voice.py.
+    /// Для конкретного Mac обидва значення підбирає engine/tune.py.
+    let echoGate = argument("--gate").flatMap { Float($0) } ?? -35
+    let levels = argument("--levels") != nil  // для живих перевірок: рівень кожного шматка
 
     init(vad: VadManager, asr: AsrManager) async {
         self.vad = vad; self.asr = asr
@@ -215,7 +302,20 @@ actor Listener {
         guard let r = try? await vad.processStreamingChunk(chunk, state: state) else { return }
         state = r.state
         let p = r.probability
+        let db = 10 * log10f(max(1e-10, chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count)))
+        let age = PlaybackStart.shared.age
+        if levels { emit(["ev": "level", "db": Double(db), "p": Double(p), "age": age ?? -1]) }
         if !active {
+            // Шматок накопичувався 256 мс, тож вікно довше на його тривалість.
+            if p >= on, let age, age < settling + Double(hop) / 16000, db <= echoGate {
+                emit(["ev": "echo", "db": Double(db), "p": Double(p)])
+                onset = chunk
+                return  // і не в before: інакше луна потрапить у розпізнавання наступної репліки
+            }
+            if !onset.isEmpty {
+                if p >= on { before.append(onset) }
+                onset = []
+            }
             before.append(chunk); if before.count > 3 { before.removeFirst() }
             guard p >= on else { return }
             active = true; voiced = 1; silent = 0; asked = false; utterance += 1
@@ -248,14 +348,14 @@ actor Listener {
             var d = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
             let started = Date()
             let r = try await asr.transcribe(padded, decoderState: &d, language: .ukrainian)
-            emit(["ev": "text", "u": u, "len": audio.count, "text": r.text, "ms": Int(Date().timeIntervalSince(started) * 1000)])
+            emit(["ev": "text", "u": u, "len": audio.count, "text": UkrainianOnly.text(r.text), "ms": Int(Date().timeIntervalSince(started) * 1000)])
         } catch { emit(["ev": "text", "u": u, "len": audio.count, "text": "", "error": "\(error)"]) }
     }
 
     /// Репліку прийнято: далі починається нова.
     func finish(_ u: Int) {
         guard u == utterance else { return }
-        active = false; speech = []; before = []
+        active = false; speech = []; before = []; onset = []
     }
 }
 
@@ -270,7 +370,10 @@ Task {
         let vad = try await VadManager(config: VadConfig(defaultThreshold: 0.6))
         let models = try await AsrModels.downloadAndLoad(version: .v3)
         let asr = AsrManager(config: .default)
-        try await asr.loadModels(models)
+        try await asr.loadModels(AsrModels(
+            encoder: models.encoder, preprocessor: models.preprocessor, decoder: models.decoder, joint: models.joint,
+            ctcHead: models.ctcHead, encoderLadder: models.encoderLadder, configuration: models.configuration,
+            vocabulary: UkrainianOnly.vocabulary(models.vocabulary), version: models.version))
         let listener = await Listener(vad: vad, asr: asr)
         let (stream, mic) = AsyncStream.makeStream(of: [Float].self)
         Task { for await s in stream { await listener.feed(s) } }
@@ -323,12 +426,18 @@ final class Injected: @unchecked Sendable {
     static let shared = Injected()
     private let lock = NSLock()
     private var data: [Float] = []
+    private var echo: [Float] = []
+    func addEcho(_ s: [Float]) { lock.lock(); echo += s; lock.unlock() }
     func add(_ s: [Float]) { lock.lock(); data += s; lock.unlock() }
     func next(_ n: Int) -> [Float] {
         lock.lock(); defer { lock.unlock() }
         let k = min(n, data.count)
         let head = Array(data.prefix(k)); data.removeFirst(k)
-        return head + (0..<(n - k)).map { _ in Float.random(in: -0.0005...0.0005) }
+        var all = head + (0..<(n - k)).map { _ in Float.random(in: -0.0005...0.0005) }
+        let e = min(n, echo.count)
+        for i in 0..<e { all[i] += echo[i] }
+        echo.removeFirst(e)
+        return all
     }
 }
 dispatchMain()
