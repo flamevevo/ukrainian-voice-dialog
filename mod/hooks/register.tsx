@@ -9,6 +9,16 @@ const VOICES = ['7', '5']
 /** Довші нотатки – це вже міркування, їх не читаємо. */
 const NOTE_MAX = 400
 
+/**
+ * Чи звернена нотатка до людини. Службові міркування приходять тим самим каналом, але англійською,
+ * тож читаємо лише українські. Кілька латинських назв («Запускаю docker compose») не заважають.
+ */
+const isForPerson = (note: string) => {
+  const cyrillic = (note.match(/[а-яіїєґ]/gi) ?? []).length
+  const latin = (note.match(/[a-z]/gi) ?? []).length
+  return cyrillic > latin || (/^[^a-zа-яіїєґ]*[а-яіїєґ]/i.test(note) && cyrillic * 3 >= latin)
+}
+
 const OFF: View = { phase: 'off', text: '', problem: '', isQuiet: false }
 const view = atom({ plugin: 'holos-voice', key: 'view' } as const, OFF, { shape: 'view-2' })
 
@@ -244,7 +254,7 @@ export const register: Register = on => {
         // Не чекаємо, доки допишуться аргументи: договорюємо одразу.
         isFlushed = true
         const said = note.trim()
-        if (!hasText && said !== '' && said.length <= NOTE_MAX) {
+        if (!hasText && said.length <= NOTE_MAX && isForPerson(said)) {
           lastReply = said
           send({ op: 'say', text: said })
         }
