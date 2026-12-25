@@ -17,12 +17,21 @@ def emit(**o):
 ACK = {'угу', 'ага', 'мгм', 'ммм', 'гм', 'хм', 'так', 'ну', 'ок', 'окей', 'ясно', 'добре', 'зрозуміло', 'зрозумів', 'точно', 'клас', 'супер', 'слухаю', 'е', 'а', 'о', 'м', 'та'}
 STOP = {'стоп', 'зупинись', 'зупинися', 'досить', 'помовчи', 'стій', 'тихо', 'замовкни', 'чекай', 'зачекай', 'почекай', 'хвилинку'}
 QUIT = ('заверши розмову', 'завершити розмову', 'закінчи розмову', 'закінчити розмову', 'кінець розмови', 'вимкни мікрофон')
+# «Повтори», «повтори ще раз, будь ласка»: лише такі слова. «Повтори це простіше» – уже прохання до Claude.
+AGAIN = {'ще', 'раз', 'разок', 'будь', 'ласка', 'прошу', 'мені', 'це', 'останнє', 'останню', 'повідомлення', 'відповідь', 'а', 'ну', 'можеш', 'давай', 'клод', 'клоде', 'еще', 'ещё', 'пожалуйста', 'будласка', 'будьласка'}
 SILENCE_MAX = 2300  # мс тиші, після яких репліка завершена в будь-якому разі
 
 
 def by_number(v):
     try: return json.load(open(os.path.join(HERE, 'voices.json'))).get(str(v), v)
     except OSError: return v
+
+
+def is_repeat(w):
+    said = [i for i in w if i not in AGAIN]
+    if len(said) != 1 or len(w) > 7: return False
+    # За початком слова: розпізнавання часом пише «повторы» чи «повторі».
+    return said[0].startswith('повтор') or (said[0] in ('прочитай', 'скажи') and 'ще' in w and 'раз' in w)
 
 
 words = lambda t: re.findall(r"[\w'’]+", t.lower())
@@ -91,7 +100,7 @@ class Conversation:
     def __init__(self, voice):
         self.inbox = queue.Queue(); self.guard = threading.RLock()
         self.chunks = {}; self.sent = []; self.done = set(); self.playing = False
-        self.cut = False; self.ended = True; self.busy = False; self.muted = False
+        self.cut = False; self.ended = True; self.busy = False; self.muted = False; self.quiet = False
         self.u = None; self.turn = Turn(); self.sp = Speaker(self, voice); self.split = self._splitter()
         self.state = None; self.ready = set(); self.held = None
 
@@ -134,6 +143,7 @@ class Conversation:
     def say(self, delta, final=False):
         if self.cut: return
         for s in self.split.push(delta, final):
+            if self.quiet: continue  # звук вимкнено: текст лишається тільки на екрані
             sid = len(self.sent); self.sent.append(s); self.playing = True; self.sp.q.put((self.sp.gen, sid, s))
         self.ended = final
         if self.u is None: self.rest()
@@ -147,6 +157,14 @@ class Conversation:
         was = self.playing
         self.sent = []; self.done = set(); self.playing = False; self.split = self._splitter()
         return (' '.join(heard)[-240:], now) if was else None
+
+    def repeat(self, text):
+        """Прочитати відповідь спочатку. Якщо вона ще пишеться, продовження долучиться саме."""
+        streaming = self.busy and not self.ended and not self.cut
+        self.silence(); parts = self.split.push(text or 'Поки що немає чого повторювати.', not streaming)
+        for s in parts:
+            sid = len(self.sent); self.sent.append(s); self.playing = True; self.sp.q.put((self.sp.gen, sid, s))
+        if self.u is None: self.rest()
 
     def nearly_done(self): return self.ended and len(self.sent) - len(self.done) <= 1
 
@@ -184,7 +202,7 @@ class Conversation:
             # Що впевненіша модель, то коротша пауза; одне-два слова («Привіт…») часто мають продовження.
             need = SILENCE_MAX if x['p'] < .5 else 1024 if x['p'] < .8 or len(w) <= 2 or x['voiced'] > 16 else 768
             # Нерозбірливий короткий звук поверх відповіді: не репліка.
-            if self.playing and x['p'] < .5 and x['voiced'] <= 5 and len(w) <= 2: need, w = 768, []
+            if self.playing and x['p'] < .5 and x['voiced'] <= 5 and len(w) <= 3: need, w = 768, []
             if x['ms'] < need: return
         self.u = None; self.io_send(op='finish', u=x['id'])
         over = self.playing
@@ -193,6 +211,7 @@ class Conversation:
             emit(ev='ignored', text=x['text']); return self.rest()
         low = ' '.join(w)
         if any(q in low for q in QUIT) and len(w) <= 6: emit(ev='quit'); return
+        if is_repeat(w): emit(ev='repeat', text=x['text']); return  # текст відповіді знає мод, він надішле op=repeat
         cut = self.silence()
         if cut is None: self.io_send(op='resume')
         if halt and (over or self.busy):
@@ -224,10 +243,15 @@ class Conversation:
             elif op == 'say': self.say(e['text'])
             elif op == 'end': self.say('', True)
             elif op == 'done': self.say('', True); self.busy = False; self.cut = False; self.u is None and self.rest()
+            elif op == 'repeat': self.repeat(e.get('text', ''))
             elif op == 'hush': self.silence(); self.cut = self.busy; self.rest()
             elif op == 'mute':
                 self.muted = e['on']; self.u = None
                 self.rest()
+            elif op == 'sound':
+                self.quiet = not e['on']
+                if self.quiet: self.silence()
+                self.u is None and self.rest()
             elif op == 'voice' and hasattr(self.sp, 'm'):
                 n = by_number(e['name'])
                 if n in self.sp.m.list_voices(): self.sp.voice = n; emit(ev='voice', name=str(e['name'])); self.say('Тепер я говорю цим голосом.', True)

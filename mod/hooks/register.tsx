@@ -9,8 +9,8 @@ const VOICES = ['7', '5']
 /** Довші нотатки – це вже міркування, їх не читаємо. */
 const NOTE_MAX = 400
 
-const OFF: View = { phase: 'off', text: '', problem: '' }
-const view = atom({ plugin: 'holos-voice', key: 'view' } as const, OFF, { shape: 'view-1' })
+const OFF: View = { phase: 'off', text: '', problem: '', isQuiet: false }
+const view = atom({ plugin: 'holos-voice', key: 'view' } as const, OFF, { shape: 'view-2' })
 
 const LABEL: Record<Phase, string> = {
   off: '',
@@ -52,6 +52,7 @@ type Api = {
   abort: (turnId: string) => Promise<void>
   show: (change: Partial<View>) => Promise<unknown>
   voice: () => Promise<string>
+  lastReply: () => Promise<string>
   log: (text: string) => void
 }
 
@@ -61,6 +62,8 @@ export const register: Register = on => {
   let turnId: string | undefined
   let tools = 0
   let isStarting = false
+  /** Останнє, що написав Claude: його читає повтор. */
+  let lastReply = ''
   let prompts = 0
 
   const send = (message: Record<string, unknown>) => {
@@ -92,9 +95,20 @@ export const register: Register = on => {
     void api.submit(e.text, false).catch(() => {})
   }
 
+  const repeat = async () => {
+    if (lastReply === '') lastReply = (await api?.lastReply().catch(() => '')) ?? ''
+    send({ op: 'repeat', text: lastReply })
+  }
+
+  const setSound = async (isOn: boolean) => {
+    send({ op: 'sound', on: isOn })
+    await show({ isQuiet: !isOn })
+  }
+
   const hear = async (e: FromEngine) => {
     if (e.ev === 'state' && e.state) await show({ phase: e.state, text: e.text ?? '' })
     else if (e.ev === 'prompt') await submit(e)
+    else if (e.ev === 'repeat') await repeat()
     else if (e.ev === 'abort') await stopTurn()
     else if (e.ev === 'quit') await stop()
     else if (e.ev === 'fatal') await stop(e.message ?? 'Голосовий модуль зупинився.')
@@ -162,6 +176,10 @@ export const register: Register = on => {
       abort: id => $.turn.abort({ turnId: id }),
       show: change => update($, view, now => ({ ...now, ...change })),
       voice: async () => String((await $.store.get('voice')) ?? DEFAULT_VOICE),
+      lastReply: async () => {
+        const rows = await $.session.messages()
+        return rows.filter(row => row.role === 'assistant' && row.text.trim() !== '').at(-1)?.text ?? ''
+      },
       log: text => void $.ui.log(`holos-voice: ${text}`, { to: 'debug' }),
     }
     await update($, view, () => OFF)
@@ -202,7 +220,9 @@ export const register: Register = on => {
   })
 
   on('turn.step', async function* ($, e, next) {
-    if (!child || e.agentId !== undefined) return yield* next(e)
+    if (e.agentId !== undefined) return yield* next(e)
+    // Пам'ятаємо відповідь і без увімкненого голосу, щоб її можна було прочитати потім.
+    let written = ''
     const stream = next(e)
     // Коротку репліку перед інструментом програма може віддати як видиму нотатку (thinking), а не як text.
     let note = ''
@@ -213,6 +233,8 @@ export const register: Register = on => {
       if (chunk.kind === 'text') {
         hasText = true
         isFlushed = false
+        written += chunk.text
+        lastReply = written
         send({ op: 'say', text: chunk.text })
       } else if (chunk.kind === 'thinking') {
         if (chunk.index !== noteIndex) note = ''
@@ -222,7 +244,10 @@ export const register: Register = on => {
         // Не чекаємо, доки допишуться аргументи: договорюємо одразу.
         isFlushed = true
         const said = note.trim()
-        if (!hasText && said !== '' && said.length <= NOTE_MAX) send({ op: 'say', text: said })
+        if (!hasText && said !== '' && said.length <= NOTE_MAX) {
+          lastReply = said
+          send({ op: 'say', text: said })
+        }
         send({ op: 'end' })
       }
       yield chunk
@@ -270,10 +295,19 @@ export const register: Register = on => {
       <Box gap="sm" justifyContent="space-between">
         <Box gap="sm">
           <Text>{LABEL[now.phase]}</Text>
+          {now.isQuiet && <Text dimColor>звук вимкнено</Text>}
           {said !== '' && <Text dimColor>{said}</Text>}
         </Box>
-        <Box gap="sm">
+        <Box gap="sm" flexWrap="wrap">
           {now.phase === 'speaking' && <Button key="hush" label="Замовкни" onPress={() => send({ op: 'hush' })} />}
+          {now.phase !== 'loading' && <Button key="repeat" label="Повтори" onPress={() => repeat()} />}
+          {now.phase !== 'loading' && (
+            <Button
+              key="sound"
+              label={now.isQuiet ? 'Увімкнути звук' : 'Вимкнути звук'}
+              onPress={() => setSound(now.isQuiet)}
+            />
+          )}
           {now.phase !== 'loading' && (
             <Button
               key="mute"
