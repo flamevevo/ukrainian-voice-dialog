@@ -19,17 +19,64 @@ const isForPerson = (note: string) => {
   return cyrillic > latin || (/^[^a-zа-яіїєґ]*[а-яіїєґ]/i.test(note) && cyrillic * 3 >= latin)
 }
 
-const OFF: View = { phase: 'off', text: '', problem: '', isQuiet: false }
-const view = atom({ plugin: 'holos-voice', key: 'view' } as const, OFF, { shape: 'view-2' })
+const OFF: View = { phase: 'off', text: '', problem: '', isQuiet: false, isNamed: false }
+const view = atom({ plugin: 'holos-voice', key: 'view' } as const, OFF, { shape: 'view-3' })
 
 const LABEL: Record<Phase, string> = {
   off: '',
   loading: 'Готую голос…',
+  asleep: '😴 Сплю, скажіть «Клоде»',
   listening: '🎙 Слухаю',
   hearing: '🎙 Чую вас',
+  waiting: '✋ Чекаю на продовження',
   thinking: '💭 Думаю',
   speaking: '🔊 Говорю',
   muted: '🔇 Мікрофон вимкнено',
+}
+
+type Step = { content: string; status: string }
+
+/** Скільки триває робота, словами: цифри голос прочитав би не в тому роді. */
+const spent = (ms: number) => {
+  const n = Math.round(ms / 60_000)
+  if (n < 1) return 'менше хвилини'
+  if (n === 1) return 'хвилину'
+  if (n === 2) return 'дві хвилини'
+  if (n < 5) return `${n} хвилини`
+  if (n >= 60) return 'понад годину'
+  return `${n <= 20 ? n : Math.round(n / 5) * 5} хвилин`
+}
+
+const left = (n: number) =>
+  n === 0 ? 'Це останній крок.' : `Після цього ще ${n} ${n === 1 ? 'крок' : n < 5 ? 'кроки' : 'кроків'}.`
+
+/** Чим зайнятий інструмент: його опис, якщо він українською, інакше загальні слова. */
+const busyWith = (tool: string, input: Record<string, unknown>) => {
+  const about = typeof input.description === 'string' ? input.description.trim() : ''
+  if (about !== '' && about.length <= 120 && isForPerson(about)) return about
+  if (tool === 'Bash') return 'виконую команду'
+  if (['Read', 'Grep', 'Glob'].includes(tool)) return 'читаю файли'
+  if (['Edit', 'Write', 'NotebookEdit'].includes(tool)) return 'змінюю файли'
+  if (['WebSearch', 'WebFetch'].includes(tool)) return 'шукаю в інтернеті'
+  if (tool === 'Agent' || tool === 'Task') return 'чекаю на помічника'
+  return 'працюю з інструментами'
+}
+
+/** План, який Claude веде під час роботи; форма залежить від інструмента. */
+const planAfter = (plan: Step[], tool: string, input: Record<string, unknown>): Step[] => {
+  const list = tool === 'TodoWrite' ? input.todos : tool.endsWith('update_plan') ? input.items : undefined
+  if (Array.isArray(list)) return list.map(i => ({ content: String(i?.content ?? ''), status: String(i?.status ?? '') }))
+  if (!tool.endsWith('update_plan')) return plan
+  const next = plan.map(i => ({ ...i }))
+  if (input.advance === true) {
+    for (const i of next) if (i.status === 'in_progress') i.status = 'completed'
+    const step = next.find(i => i.status === 'pending')
+    if (step) step.status = 'in_progress'
+  }
+  if (Array.isArray(input.done)) for (const n of input.done) if (next[Number(n) - 1]) next[Number(n) - 1]!.status = 'completed'
+  const step = next[Number(input.start) - 1]
+  if (step) step.status = 'in_progress'
+  return next
 }
 
 const GUIDE = `The person is talking with you by voice: this prompt was transcribed by local speech recognition, and your visible text is read aloud in Ukrainian as you write it.
@@ -48,11 +95,15 @@ type FromEngine = {
   message?: string
   heard?: string | null
   cut?: string | null
+  /** Репліка скінчилася словами «заверши розмову». */
+  last?: boolean
+  on?: boolean
+  rate?: number
 }
 
 /** Виклики, які живуть довше за один хук; їх створює session.start. */
 type Api = {
-  open: (voice: string) => Promise<Child>
+  open: () => Promise<Child>
   send: (token: Child, text: string) => Promise<void>
   read: (token: Child) => ReturnType<EngineInterface['process']['read']>
   close: (token: Child) => Promise<void>
@@ -60,8 +111,13 @@ type Api = {
   /** Рядок, який читає модель, а людина не бачить. */
   note: (text: string) => Promise<unknown>
   abort: (turnId: string) => Promise<void>
+  /** Дописати в поле вводу, нічого не надсилаючи. */
+  draft: (text: string) => Promise<unknown>
   show: (change: Partial<View>) => Promise<unknown>
-  voice: () => Promise<string>
+  save: (key: 'named' | 'rate', value: boolean | number) => Promise<unknown>
+  isNamed: () => Promise<boolean>
+  now: () => Promise<number>
+  sleep: (ms: number) => Promise<void>
   lastReply: () => Promise<string>
   log: (text: string) => void
 }
@@ -75,6 +131,16 @@ export const register: Register = on => {
   /** Останнє, що написав Claude: його читає повтор. */
   let lastReply = ''
   let prompts = 0
+  /** Притримане словом «чекай»: ще не надіслане. */
+  let kept = ''
+  /** Чим зайнята поточна робота: для «що там?». */
+  let plan: Step[] = []
+  let doing = ''
+  let startedAt = 0
+  let last: { tool: string; input: Record<string, unknown> } | undefined
+  /** Чого програма чекає від людини; номер відрізняє новий запит від старого. */
+  let waitingFor = ''
+  let waits = 0
 
   const send = (message: Record<string, unknown>) => {
     if (api && child) void api.send(child, JSON.stringify(message) + '\n').catch(() => {})
@@ -94,6 +160,7 @@ export const register: Register = on => {
         `The person interrupted your spoken reply. They heard: "${e.heard || '(only its beginning)'}". They cut you off during: "${e.cut}". The rest was not heard.`,
       )
     }
+    if (e.last) context.push('The person has just ended the voice conversation: this reply will be read on the screen, not heard.')
     await api.note(context.join('\n\n')).catch(error => api?.log(String(error)))
     // Робота з інструментами триває: репліка доповнює її, а не скасовує.
     if (turnId && tools > 0) {
@@ -110,6 +177,46 @@ export const register: Register = on => {
     send({ op: 'repeat', text: lastReply })
   }
 
+  const report = async () => {
+    const now = (await api?.now()) ?? 0
+    const step = plan.find(i => i.status === 'in_progress')
+    const text = !turnId
+      ? 'Зараз нічого не роблю.'
+      : waitingFor !== ''
+        ? 'Чекаю на тебе: потрібна відповідь на екрані.'
+        : [
+            `Працюю вже ${spent(now - startedAt)}.`,
+            step && isForPerson(step.content) ? `Зараз: ${step.content}.` : doing !== '' ? `Зараз ${doing}.` : 'Зараз думаю.',
+            step ? left(plan.filter(i => i.status === 'pending').length) : '',
+          ].filter(part => part !== '').join(' ')
+    send({ op: 'tell', text })
+  }
+
+  /** Робота стала й чекає на людину: кажемо про це вголос. Відповідають лише на екрані. */
+  const announce = async (kind: string) => {
+    waits += 1
+    waitingFor = kind
+    const mine = waits
+    if (kind === '' || !child) return
+    await api?.sleep(1500)
+    if (mine !== waits) return
+    const questions = last?.tool === 'AskUserQuestion' ? last.input.questions : undefined
+    const question = Array.isArray(questions) ? String(questions[0]?.question ?? '') : ''
+    const about = typeof last?.input.description === 'string' && isForPerson(last.input.description) ? last.input.description : ''
+    const text =
+      question !== ''
+        ? `Маю питання. ${isForPerson(question) ? question : ''} Відповідь обери на екрані.`
+        : kind === 'permission prompt' || kind === 'sandbox request'
+          ? `Потрібен твій дозвіл${about === '' ? '' : `: ${about}`}. Подивись на екран.`
+          : 'Потрібна твоя відповідь на екрані.'
+    send({ op: 'tell', text, auto: true })
+  }
+
+  const setNamed = async (isNamed: boolean) => {
+    await api?.save('named', isNamed)
+    await show({ isNamed })
+  }
+
   const setSound = async (isOn: boolean) => {
     send({ op: 'sound', on: isOn })
     await show({ isQuiet: !isOn })
@@ -118,7 +225,11 @@ export const register: Register = on => {
   const hear = async (e: FromEngine) => {
     if (e.ev === 'state' && e.state) await show({ phase: e.state, text: e.text ?? '' })
     else if (e.ev === 'prompt') await submit(e)
+    else if (e.ev === 'kept') kept = e.text ?? ''
     else if (e.ev === 'repeat') await repeat()
+    else if (e.ev === 'status') await report()
+    else if (e.ev === 'named') await setNamed(e.on === true)
+    else if (e.ev === 'rate') await api?.save('rate', e.rate ?? 1)
     else if (e.ev === 'abort') await stopTurn()
     else if (e.ev === 'quit') await stop()
     else if (e.ev === 'fatal') await stop(e.message ?? 'Голосовий модуль зупинився.')
@@ -149,8 +260,8 @@ export const register: Register = on => {
     isStarting = true
     prompts = 0
     try {
-      await show({ phase: 'loading', text: '', problem: '' })
-      const token = await api.open(await api.voice())
+      await show({ phase: 'loading', text: '', problem: '', isNamed: await api.isNamed() })
+      const token = await api.open()
       child = token
       if (turnId) send({ op: 'start' })
       void listen(api, token)
@@ -164,15 +275,21 @@ export const register: Register = on => {
   const stop = async (problem = '') => {
     const token = child
     child = undefined
+    const unsent = kept
+    kept = ''
     if (api && token) await api.close(token).catch(() => {})
+    if (api && unsent !== '') await api.draft(unsent).catch(error => api?.log(String(error)))
     await show({ ...OFF, problem })
   }
 
   on('session.start', async ($, e, next) => {
     api = {
-      open: async voice => {
+      open: async () => {
+        const voice = String((await $.store.get('voice')) ?? DEFAULT_VOICE)
+        const rate = String(Number(await $.store.get('rate')) || 1)
+        const isNamed = (await $.store.get('named')) === true
         const { token } = await $.process.open({
-          argv: [`${ROOT}/voice-env/bin/python`, '-W', 'ignore', `${ROOT}/engine/voice.py`, '--voice', voice],
+          argv: [`${ROOT}/voice-env/bin/python`, '-W', 'ignore', `${ROOT}/engine/voice.py`, '--voice', voice, '--rate', rate, ...(isNamed ? ['--named'] : [])],
           cwd: ROOT,
         })
         return token
@@ -184,8 +301,15 @@ export const register: Register = on => {
         $.prompt.submit(isSteering ? { text, asUser: true, wait: false } : { text, asUser: true }),
       note: text => $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }),
       abort: id => $.turn.abort({ turnId: id }),
+      draft: async text => {
+        const box = await $.prompt.read()
+        return $.prompt.fill({ text: box.text.trim() === '' ? text : ` ${text}`, mode: 'append' })
+      },
       show: change => update($, view, now => ({ ...now, ...change })),
-      voice: async () => String((await $.store.get('voice')) ?? DEFAULT_VOICE),
+      save: (key, value) => $.store.set(key, value),
+      isNamed: async () => (await $.store.get('named')) === true,
+      now: () => $.clock.now(),
+      sleep: ms => $.clock.sleep(ms),
       lastReply: async () => {
         const rows = await $.session.messages()
         return rows.filter(row => row.role === 'assistant' && row.text.trim() !== '').at(-1)?.text ?? ''
@@ -220,8 +344,17 @@ export const register: Register = on => {
     return { text: 'Вмикаю голосову розмову.' }
   })
 
+  on('session.state', ($, e, next) => {
+    const kind = e.status === 'waiting' ? (e.waitingFor ?? 'input needed') : ''
+    if (kind !== waitingFor) void announce(kind).catch(error => api?.log(String(error)))
+    return next(e)
+  })
+
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) {
+      plan = []
+      doing = ''
+      void $.clock.now().then(ms => { startedAt = ms })
       turnId = e.turnId
       tools = 0
       send({ op: 'start' })
@@ -269,6 +402,10 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     tools += 1
+    const input = e as unknown as Record<string, unknown>
+    last = { tool: e.tool, input }
+    plan = planAfter(plan, e.tool, input)
+    if (!e.tool.endsWith('update_plan') && e.tool !== 'TodoWrite') doing = busyWith(e.tool, input)
     try {
       return await next(e)
     } finally {
@@ -311,6 +448,16 @@ export const register: Register = on => {
         <Box gap="sm" flexWrap="wrap">
           {now.phase === 'speaking' && <Button key="hush" label="Замовкни" onPress={() => send({ op: 'hush' })} />}
           {now.phase !== 'loading' && <Button key="repeat" label="Повтори" onPress={() => repeat()} />}
+          {now.phase !== 'loading' && (
+            <Button
+              key="named"
+              label={now.isNamed ? 'Слухати завжди' : "На ім'я"}
+              onPress={async () => {
+                send({ op: 'named', on: !now.isNamed })
+                await setNamed(!now.isNamed)
+              }}
+            />
+          )}
           {now.phase !== 'loading' && (
             <Button
               key="sound"

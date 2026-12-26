@@ -56,10 +56,10 @@ def speakable(t):
 
 
 class Sentences:
-    """Нарізає потік тексту на речення, пропускає код і таблиці."""
+    """Нарізає потік тексту на речення з номером думки (абзацу), пропускає код і таблиці."""
     END = re.compile(r'[.!?…]+["»)\*]*(?=\s)|\n+')
 
-    def __init__(self): self.buf = ''; self.code = False; self.first = True
+    def __init__(self): self.buf = ''; self.code = False; self.first = True; self.par = 0
 
     def push(self, delta, final=False):
         self.buf += delta; out = []
@@ -72,18 +72,18 @@ class Sentences:
                 self.buf = self.buf[i + 3:]; self.code = False; continue
             fence = self.buf.find('```'); m = self.END.search(self.buf)
             if fence >= 0 and (not m or fence < m.end()):
-                self._add(out, self.buf[:fence]); self.buf = self.buf[fence + 3:]; self.code = True; continue
+                self._add(out, self.buf[:fence]); self.buf = self.buf[fence + 3:]; self.code = True; self.par += 1; continue
             if m:
-                self._add(out, self.buf[:m.end()]); self.buf = self.buf[m.end():]; continue
+                self._add(out, self.buf[:m.end()]); self.par += '\n' in m.group(); self.buf = self.buf[m.end():]; continue
             # Перше речення довге: починаємо говорити з першої частини.
             c = re.search(r'^.{45,}?[,;:–—](?=\s)', self.buf, re.S) if self.first else None
             if c: self._add(out, c.group(0)); self.buf = self.buf[c.end():]; continue
             break
         if final and not self.code: self._add(out, self.buf)
-        if final: self.buf = ''; self.code = False; self.first = True
+        if final: self.buf = ''; self.code = False; self.first = True; self.par += 1
         return out
 
     def _add(self, out, s):
         if s.lstrip().startswith('|'): return
         s = speakable(s)
-        if s: out.append(s); self.first = False
+        if s: out.append((self.par, s)); self.first = False

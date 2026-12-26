@@ -332,24 +332,35 @@ actor Listener {
             silent += 1
             if !asked {
                 asked = true
-                let audio = speech, u = utterance
-                let tail = audio.suffix(128_000)
-                emit(["ev": "pause", "u": u, "voiced": voiced, "pcm": tail.withUnsafeBytes { Data($0) }.base64EncodedString()])
-                Task { await self.transcribe(audio, u) }
+                ask(speech, last: false)
             }
             emit(["ev": "silence", "u": utterance, "ms": silent * 256])
         }
     }
 
-    private func transcribe(_ audio: [Float], _ u: Int) async {
+    private func ask(_ audio: [Float], last: Bool) {
+        let u = utterance
+        let tail = audio.suffix(128_000)
+        emit(["ev": "pause", "u": u, "voiced": voiced, "last": last, "pcm": tail.withUnsafeBytes { Data($0) }.base64EncodedString()])
+        Task { await self.transcribe(audio, u, last) }
+    }
+
+    /// Мікрофон вимикають посеред репліки: розпізнаємо сказане до цієї миті, далі не слухаємо.
+    func flush(_ u: Int) {
+        guard active, u == utterance else { return }
+        ask(speech + rest, last: true)
+        rest = []; finish(u)
+    }
+
+    private func transcribe(_ audio: [Float], _ u: Int, _ last: Bool) async {
         do {
             var padded = audio
             if padded.count < 24_000 { padded += [Float](repeating: 0, count: 24_000 - padded.count) }
             var d = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
             let started = Date()
             let r = try await asr.transcribe(padded, decoderState: &d, language: .ukrainian)
-            emit(["ev": "text", "u": u, "len": audio.count, "text": UkrainianOnly.text(r.text), "ms": Int(Date().timeIntervalSince(started) * 1000)])
-        } catch { emit(["ev": "text", "u": u, "len": audio.count, "text": "", "error": "\(error)"]) }
+            emit(["ev": "text", "u": u, "len": audio.count, "last": last, "conf": Double(r.confidence), "text": UkrainianOnly.text(r.text), "ms": Int(Date().timeIntervalSince(started) * 1000)])
+        } catch { emit(["ev": "text", "u": u, "len": audio.count, "last": last, "text": "", "error": "\(error)"]) }
     }
 
     /// Репліку прийнято: далі починається нова.
@@ -401,6 +412,7 @@ Task {
                 case "resume": output.resume()
                 case "stop": output.stop()
                 case "finish": let u = o["u"] as? Int ?? 0; Task { await listener.finish(u) }
+                case "flush": let u = o["u"] as? Int ?? 0; Task { await listener.flush(u) }
                 case "say_file":  // лише для перевірок: «вимовити» файл у мікрофон
                     if file != nil, let p = o["path"] as? String,
                         let s = try? AudioConverter().resampleAudioFile(URL(fileURLWithPath: p))
